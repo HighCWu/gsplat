@@ -2605,3 +2605,380 @@ class _RasterizeToPixels2DGS(torch.autograd.Function):
             None,
             None,
         )
+
+
+def fully_fused_projection_image_gs(
+    means: Tensor,  # [..., N, 2]
+    covars: Optional[Tensor],  # [..., N, 3] or None
+    thetas: Optional[Tensor],  # [..., N] or None
+    scales: Optional[Tensor],  # [..., N, 2] or None
+    opacities: Optional[Tensor],  # [..., N] or None
+    width: int,
+    height: int,
+    eps2d: float = 0.3,
+    radius_clip: float = 0.0,
+    calc_compensations: bool = False,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Projects 2D Gaussians defined in NDC space to screen space.
+
+    This function fuses the process of computing 2D covariances from thetas and scales,
+    and then projects them to pixel space.
+
+    Args:
+        means: Gaussian means in NDC space. [..., N, 2]
+        covars: Gaussian covariances (flattened upper triangle). [..., N, 3] Optional.
+        thetas: Rotation angles in radians. [..., N] Optional.
+        scales: Scales. [..., N, 2] Optional.
+        opacities: Gaussian opacities in range [0, 1]. If provided, will be used for culling. [..., N] Optional.
+        width: Image width.
+        height: Image height.
+        eps2d: A epsilon added to the 2D covariance for numerical stability. Default: 0.3.
+        radius_clip: Gaussians with projected radii smaller than this value will be ignored. Default: 0.0.
+        calc_compensations: If True, a view-dependent opacity compensation factor will be computed. Default: False.
+
+    Returns:
+        A tuple:
+
+        - **radii**. The maximum radius of the projected Gaussians in pixel unit. Int32 tensor of shape [..., N, 2].
+        - **means2d**. Projected Gaussian means in 2D pixel space. [..., N, 2]
+        - **depths**. The z-depth of the projected Gaussians (always 0 for 2D). [..., N]
+        - **conics**. Inverse of the projected covariances. Flattend upper triangle with shape [..., N, 3]
+        - **compensations**. The view-dependent opacity compensation factor. [..., N]
+    """
+    batch_dims = means.shape[:-2]
+    N = means.shape[-2]
+    assert means.shape == batch_dims + (N, 2), means.shape
+    means = means.contiguous()
+
+    if covars is not None:
+        assert covars.shape == batch_dims + (N, 3), covars.shape
+        covars = covars.contiguous()
+    else:
+        assert thetas is not None, "covars or thetas is required"
+        assert scales is not None, "covars or scales is required"
+        assert thetas.shape == batch_dims + (N,), thetas.shape
+        assert scales.shape == batch_dims + (N, 2), scales.shape
+        thetas = thetas.contiguous()
+        scales = scales.contiguous()
+    
+    if opacities is not None:
+        assert opacities.shape == batch_dims + (N,), opacities.shape
+        opacities = opacities.contiguous()
+
+    return _FullyFusedProjectionImageGS.apply(
+        means,
+        covars,
+        thetas,
+        scales,
+        opacities,
+        width,
+        height,
+        eps2d,
+        radius_clip,
+        calc_compensations,
+    )
+
+
+class _FullyFusedProjectionImageGS(torch.autograd.Function):
+    """Projects 2D Gaussians to screen space."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        means: Tensor,  # [..., N, 2]
+        covars: Optional[Tensor],  # [..., N, 3] or None
+        thetas: Optional[Tensor],  # [..., N] or None
+        scales: Optional[Tensor],  # [..., N, 2] or None
+        opacities: Optional[Tensor], # [..., N] or None
+        width: int,
+        height: int,
+        eps2d: float,
+        radius_clip: float,
+        calc_compensations: bool,
+    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        radii, means2d, depths, conics, compensations = _make_lazy_cuda_func(
+            "projection_image_gs_fused_fwd"
+        )(
+            means,
+            covars,
+            thetas,
+            scales,
+            opacities,
+            width,
+            height,
+            eps2d,
+            radius_clip,
+            calc_compensations,
+        )
+        if not calc_compensations:
+            compensations = None
+        
+        ctx.save_for_backward(
+            means, covars, thetas, scales, radii, conics, compensations
+        )
+        ctx.width = width
+        ctx.height = height
+        ctx.eps2d = eps2d
+
+        return radii, means2d, depths, conics, compensations
+
+    @staticmethod
+    def backward(ctx, v_radii, v_means2d, v_depths, v_conics, v_compensations):
+        (
+            means,
+            covars,
+            thetas,
+            scales,
+            radii,
+            conics,
+            compensations,
+        ) = ctx.saved_tensors
+        width = ctx.width
+        height = ctx.height
+        eps2d = ctx.eps2d
+
+        if v_compensations is not None:
+            v_compensations = v_compensations.contiguous()
+            
+        v_means, v_covars, v_thetas, v_scales = _make_lazy_cuda_func(
+            "projection_image_gs_fused_bwd"
+        )(
+            means,
+            covars,
+            thetas,
+            scales,
+            width,
+            height,
+            eps2d,
+            radii,
+            conics,
+            compensations,
+            v_means2d.contiguous(),
+            v_depths.contiguous(),
+            v_conics.contiguous(),
+            v_compensations,
+        )
+        
+        #
+        # Return gradients for inputs, None for non-Tensor inputs
+        #
+        v_opacities = None # opacities are used for culling, not differentiable in projection
+        
+        # Match the order of inputs in the forward pass
+        return (
+            v_means if ctx.needs_input_grad[0] else None,
+            v_covars if ctx.needs_input_grad[1] else None,
+            v_thetas if ctx.needs_input_grad[2] else None,
+            v_scales if ctx.needs_input_grad[3] else None,
+            v_opacities,
+            None, # width
+            None, # height
+            None, # eps2d
+            None, # radius_clip
+            None, # calc_compensations
+        )
+
+
+def rasterize_to_pixels_image_gs(
+    means2d: Tensor,  # [..., N, 2] or [nnz, 2]
+    conics: Tensor,  # [..., N, 3] or [nnz, 3]
+    colors: Tensor,  # [..., N, channels] or [nnz, channels]
+    opacities: Tensor,  # [..., N] or [nnz]
+    image_width: int,
+    image_height: int,
+    tile_size: int,
+    isect_offsets: Tensor,  # [..., tile_height, tile_width]
+    flatten_ids: Tensor,  # [n_isects]
+    backgrounds: Optional[Tensor] = None,  # [..., channels]
+    masks: Optional[Tensor] = None,  # [..., tile_height, tile_width]
+    packed: bool = False,
+) -> Tensor:
+    """Rasterizes 2D Gaussians to pixels using linear blending.
+
+    Args:
+        means2d: Projected Gaussian means. [..., N, 2] if packed is False, [nnz, 2] if packed is True.
+        conics: Inverse of the projected covariances. [..., N, 3] if packed is False, [nnz, 3] if packed is True.
+        colors: Gaussian colors or ND features. [..., N, channels] if packed is False, [nnz, channels] if packed is True.
+        opacities: Gaussian opacities that support per-view values. [..., N] if packed is False, [nnz] if packed is True.
+        image_width: Image width.
+        image_height: Image height.
+        tile_size: Tile size.
+        isect_offsets: Intersection offsets from `isect_offset_encode()`. [..., tile_height, tile_width]
+        flatten_ids: The flatten indices from `isect_tiles()`. [n_isects]
+        backgrounds: Background colors. [..., channels]. Default: None.
+        masks: Optional tile mask to skip rendering. [..., tile_height, tile_width]. Default: None.
+        packed: If True, the input tensors are expected to be packed. Default: False.
+
+    Returns:
+        Rendered colors, shape [..., image_height, image_width, channels]
+    """
+
+    image_dims = means2d.shape[:-2]
+    channels = colors.shape[-1]
+    device = means2d.device
+    if packed:
+        nnz = means2d.size(0)
+        assert means2d.shape == (nnz, 2), means2d.shape
+        assert conics.shape == (nnz, 3), conics.shape
+        assert colors.shape[0] == nnz, colors.shape
+    else:
+        N = means2d.size(-2)
+        assert means2d.shape == image_dims + (N, 2), means2d.shape
+        assert conics.shape == image_dims + (N, 3), conics.shape
+        assert colors.shape == image_dims + (N, channels), colors.shape
+    
+    if backgrounds is not None:
+        assert backgrounds.shape == image_dims + (channels,), backgrounds.shape
+        backgrounds = backgrounds.contiguous()
+    if masks is not None:
+        assert masks.shape == isect_offsets.shape, masks.shape
+        masks = masks.contiguous()
+        
+    # Pad channels if necessary (same logic as rasterize_to_pixels)
+    if channels > 513 or channels == 0:
+        raise ValueError(f"Unsupported number of color channels: {channels}")
+    if channels not in (
+        1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 512, 513,
+    ):
+        padded_channels = (1 << (channels - 1).bit_length()) - channels
+        colors = torch.cat(
+            [
+                colors,
+                torch.zeros(*colors.shape[:-1], padded_channels, device=device),
+            ],
+            dim=-1,
+        )
+        if backgrounds is not None:
+            backgrounds = torch.cat(
+                [
+                    backgrounds,
+                    torch.zeros(
+                        *backgrounds.shape[:-1], padded_channels, device=device
+                    ),
+                ],
+                dim=-1,
+            )
+    else:
+        padded_channels = 0
+
+    tile_height, tile_width = isect_offsets.shape[-2:]
+    assert tile_height * tile_size >= image_height
+    assert tile_width * tile_size >= image_width
+
+    render_colors = _RasterizeToPixelsImageGS.apply(
+        means2d.contiguous(),
+        conics.contiguous(),
+        colors.contiguous(),
+        opacities.contiguous(),
+        backgrounds,
+        masks,
+        image_width,
+        image_height,
+        tile_size,
+        isect_offsets.contiguous(),
+        flatten_ids.contiguous(),
+    )
+
+    if padded_channels > 0:
+        render_colors = render_colors[..., :-padded_channels]
+    return render_colors
+
+
+class _RasterizeToPixelsImageGS(torch.autograd.Function):
+    """Rasterize 2D gaussians with linear blending"""
+
+    @staticmethod
+    def forward(
+        ctx,
+        means2d: Tensor,  # [..., N, 2] or [nnz, 2]
+        conics: Tensor,  # [..., N, 3] or [nnz, 3]
+        colors: Tensor,  # [..., N, channels] or [nnz, channels]
+        opacities: Tensor,  # [..., N] or [nnz]
+        backgrounds: Optional[Tensor],  # [..., channels]
+        masks: Optional[Tensor],  # [..., tile_height, tile_width]
+        width: int,
+        height: int,
+        tile_size: int,
+        isect_offsets: Tensor,  # [..., tile_height, tile_width]
+        flatten_ids: Tensor,  # [n_isects]
+    ) -> Tensor:
+        render_colors = _make_lazy_cuda_func(
+            "rasterize_to_pixels_image_gs_fwd"
+        )(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            backgrounds,
+            masks,
+            width,
+            height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+        )
+
+        ctx.save_for_backward(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            masks,
+            isect_offsets,
+            flatten_ids,
+        )
+        ctx.width = width
+        ctx.height = height
+        ctx.tile_size = tile_size
+
+        return render_colors
+
+    @staticmethod
+    def backward(
+        ctx,
+        v_render_colors: Tensor,  # [..., H, W, channels]
+    ):
+        (
+            means2d,
+            conics,
+            colors,
+            opacities,
+            masks,
+            isect_offsets,
+            flatten_ids,
+        ) = ctx.saved_tensors
+        width = ctx.width
+        height = ctx.height
+        tile_size = ctx.tile_size
+        
+        v_means2d, v_conics, v_colors, v_opacities = _make_lazy_cuda_func("rasterize_to_pixels_image_gs_bwd")(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            masks,
+            width,
+            height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            v_render_colors.contiguous(),
+        )
+
+        # Gradients for backgrounds are not computed in this model
+        v_backgrounds = None
+        
+        # Match the order of inputs in the forward pass
+        return (
+            v_means2d,
+            v_conics,
+            v_colors,
+            v_opacities,
+            v_backgrounds,
+            None, # masks
+            None, # width
+            None, # height
+            None, # tile_size
+            None, # isect_offsets
+            None, # flatten_ids
+        )

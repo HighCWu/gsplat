@@ -84,7 +84,7 @@ void launch_projection_ewa_3dgs_fused_bwd_kernel(
     const bool viewmats_requires_grad,
     // outputs
     at::Tensor v_means,   // [..., N, 3]
-    at::Tensor v_covars,  // [..., N, 3, 3]
+    at::Tensor v_covars,  // [..., N, 6]
     at::Tensor v_quats,   // [..., N, 4]
     at::Tensor v_scales,  // [..., N, 3]
     at::Tensor v_viewmats // [..., C, 4, 4]
@@ -278,6 +278,50 @@ void launch_projection_ut_3dgs_fused_kernel(
     at::Tensor depths,                     // [C, N]
     at::Tensor conics,                     // [C, N, 3]
     at::optional<at::Tensor> compensations // [C, N] optional
+);
+
+void launch_projection_image_gs_fused_fwd_kernel(
+    // inputs
+    const at::Tensor means,                // [..., N, 2]
+    const at::optional<at::Tensor> covars, // [..., N, 3] optional
+    const at::optional<at::Tensor> thetas, // [..., N] optional
+    const at::optional<at::Tensor> scales, // [..., N, 2] optional
+    const at::optional<at::Tensor> opacities, // [..., N] optional
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const float eps2d,
+    const float radius_clip,
+    // outputs
+    at::Tensor radii,                      // [..., N, 2]
+    at::Tensor means2d,                    // [..., N, 2]
+    at::Tensor depths,                     // [..., N]
+    at::Tensor conics,                     // [..., N, 3]
+    at::optional<at::Tensor> compensations // [..., N] optional
+);
+void launch_projection_image_gs_fused_bwd_kernel(
+    // inputs
+    // fwd inputs
+    const at::Tensor means,                // [..., N, 2]
+    const at::optional<at::Tensor> covars, // [..., N, 3] optional
+    const at::optional<at::Tensor> thetas, // [..., N] optional
+    const at::optional<at::Tensor> scales, // [..., N, 2] optional
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const float eps2d,
+    // fwd outputs
+    const at::Tensor radii,                       // [..., N, 2]
+    const at::Tensor conics,                      // [..., N, 3]
+    const at::optional<at::Tensor> compensations, // [..., N] optional
+    // grad outputs
+    const at::Tensor v_means2d,                     // [..., N, 2]
+    const at::Tensor v_depths,                      // [..., N]
+    const at::Tensor v_conics,                      // [..., N, 3]
+    const at::optional<at::Tensor> v_compensations, // [..., N] optional
+    // outputs
+    at::Tensor v_means,   // [..., N, 2]
+    at::Tensor v_covars,  // [..., N, 3]
+    at::Tensor v_thetas,  // [..., N]
+    at::Tensor v_scales   // [..., N, 2]
 );
 
 } // namespace gsplat

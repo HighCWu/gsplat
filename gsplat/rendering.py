@@ -14,11 +14,13 @@ from .cuda._wrapper import (
     fully_fused_projection,
     fully_fused_projection_2dgs,
     fully_fused_projection_with_ut,
+    fully_fused_projection_image_gs,
     isect_offset_encode,
     isect_tiles,
     rasterize_to_pixels,
     rasterize_to_pixels_2dgs,
     rasterize_to_pixels_eval3d,
+    rasterize_to_pixels_image_gs,
     spherical_harmonics,
 )
 from .distributed import (
@@ -1772,3 +1774,173 @@ def rasterization_2dgs_inria_wrapper(
         "gaussian_ids": None,
     }
     return (render_colors, render_alphas), meta
+
+
+###### Image GS ######
+def rasterization_image_gs(
+    means: Tensor,  # [..., N, 2]
+    colors: Tensor,  # [..., N, D]
+    opacities: Tensor,  # [..., N]
+    width: int,
+    height: int,
+    thetas: Optional[Tensor] = None,  # [..., N]
+    scales: Optional[Tensor] = None,  # [..., N, 2]
+    eps2d: float = 0.3,
+    radius_clip: float = 0.0,
+    tile_size: int = 16,
+    backgrounds: Optional[Tensor] = None,
+    packed: bool = False,
+    covars: Optional[Tensor] = None, # [..., N, 3]
+    blend_mode: Literal["linear", "alpha"] = "linear",
+    rasterize_mode: Literal["classic", "antialiased"] = "classic",
+    absgrad: bool = False,
+) -> Tuple[Tensor, Optional[Tensor], Dict]:
+    """Rasterize a set of 2D Gaussians (ImageGS) to an image plane.
+    
+    This function provides a specialized pipeline for rendering Gaussians that are
+    defined directly in a 2D normalized device coordinate (NDC) space. It supports
+    two different blending modes for handling overlapping Gaussians.
+
+    Args:
+        means: The 2D centers of the Gaussians in NDC space [-1, 1]. [..., N, 2]
+        colors: The colors or features of the Gaussians. [..., N, D]
+        opacities: The opacities of the Gaussians. [..., N]
+        width: The width of the image.
+        height: The height of the image.
+        thetas: The rotation angles of the Gaussians in radians. [..., N]. Optional if covars provided.
+        scales: The scales of the Gaussians. [..., N, 2]. Optional if covars provided.
+        eps2d: An epsilon added for numerical stability. Default is 0.3.
+        radius_clip: Gaussians with 2D radius smaller or equal than this value will be
+            skipped. Default is 0.0.
+        tile_size: The size of the tiles for rasterization. Default is 16.
+        backgrounds: The background colors. [..., D]. Default is None.
+        packed: Whether to use packed mode. Not fully optimized for ImageGS yet. Default: False.
+        covars: Optional pre-computed covariance matrices (upper triangle). If provided,
+            `thetas` and `scales` will be ignored. [..., N, 3], Default is None.
+        blend_mode: The blending mode for handling overlapping Gaussians.
+            'linear': Additive linear blending (`C = sum(C_i * o_i * w_i)`). Does not model occlusion.
+            'alpha': Standard alpha compositing, which models occlusion.
+            Default is 'linear'.
+        rasterize_mode: The anti-aliasing mode. 'classic' or 'antialiased'. Default is 'classic'.
+        absgrad: If true, computes absolute gradients for means2d (only for 'alpha' blend mode). Default is False.
+
+
+    Returns:
+        A tuple:
+
+        **render_colors**: The rendered colors/features. [..., height, width, D].
+
+        **render_alphas**: The rendered alphas (only for 'alpha' blend mode). [..., height, width, 1].
+
+        **meta**: A dictionary of intermediate results.
+    """
+    meta = {}
+    
+    if rasterize_mode == "antialiased" and opacities is None:
+        raise ValueError("Opacities must be provided for 'antialiased' mode.")
+
+    if covars is None:
+        assert thetas is not None and scales is not None, "thetas and scales are required if covars is not provided."
+
+    batch_dims = means.shape[:-2]
+    B = math.prod(batch_dims)
+    
+    # Project Gaussians to screen space
+    radii, means2d, depths, conics, compensations = fully_fused_projection_image_gs(
+        means,
+        covars,
+        thetas,
+        scales,
+        opacities,
+        width,
+        height,
+        eps2d=eps2d,
+        radius_clip=radius_clip,
+        calc_compensations=(rasterize_mode == "antialiased"),
+    )
+    
+    if compensations is not None:
+        opacities = opacities * compensations
+
+    meta.update(
+        {
+            "radii": radii,
+            "means2d": means2d,
+            "depths": depths,
+            "conics": conics,
+        }
+    )
+
+    # Identify intersecting tiles
+    tile_width = math.ceil(width / float(tile_size))
+    tile_height = math.ceil(height / float(tile_size))
+
+    if packed:
+        import warnings
+        warnings.warn("Packed mode is not fully optimized for rasterization_image_gs and may behave like unpacked mode.")
+
+    tiles_per_gauss, isect_ids, flatten_ids = isect_tiles(
+        means2d[None],
+        radii[None],
+        depths[None],
+        tile_size,
+        tile_width,
+        tile_height,
+        packed=False,
+        n_images=B,
+    )
+    tiles_per_gauss = tiles_per_gauss.squeeze(0)
+    isect_offsets = isect_offset_encode(isect_ids, B, tile_width, tile_height)
+    isect_offsets = isect_offsets.reshape(batch_dims + (tile_height, tile_width))
+    
+    meta.update(
+        {
+            "tile_width": tile_width,
+            "tile_height": tile_height,
+            "tiles_per_gauss": tiles_per_gauss,
+            "isect_ids": isect_ids,
+            "flatten_ids": flatten_ids,
+            "isect_offsets": isect_offsets,
+            "width": width,
+            "height": height,
+            "tile_size": tile_size,
+        }
+    )
+
+    # Rasterize based on the selected blend mode
+    if blend_mode == "linear":
+        render_colors = rasterize_to_pixels_image_gs(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            width,
+            height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            packed=False,
+        )
+        render_alphas = None # Linear blend does not produce an alpha channel
+
+    elif blend_mode == "alpha":
+        # Re-using the standard 3DGS alpha-blend rasterizer.
+        render_colors, render_alphas = rasterize_to_pixels(
+            means2d,
+            conics,
+            colors,
+            opacities,
+            width,
+            height,
+            tile_size,
+            isect_offsets,
+            flatten_ids,
+            backgrounds=backgrounds,
+            packed=False,
+            absgrad=absgrad,
+        )
+    else:
+        raise ValueError(f"Unknown blend_mode: '{blend_mode}'. Supported modes are 'linear' and 'alpha'.")
+
+    return render_colors, render_alphas, meta

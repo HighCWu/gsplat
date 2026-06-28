@@ -1018,4 +1018,155 @@ projection_ut_3dgs_fused(
     return std::make_tuple(radii, means2d, depths, conics, compensations);
 }
 
+std::tuple<
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor>
+projection_image_gs_fused_fwd(
+    const at::Tensor means,                // [..., N, 2]
+    const at::optional<at::Tensor> covars, // [..., N, 3] optional
+    const at::optional<at::Tensor> thetas, // [..., N] optional
+    const at::optional<at::Tensor> scales, // [..., N, 2] optional
+    const at::optional<at::Tensor> opacities, // [..., N] optional
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const float eps2d,
+    const float radius_clip,
+    const bool calc_compensations
+) {
+    DEVICE_GUARD(means);
+    CHECK_INPUT(means);
+    if (covars.has_value()) {
+        CHECK_INPUT(covars.value());
+    } else {
+        assert(thetas.has_value() && scales.has_value());
+        CHECK_INPUT(thetas.value());
+        CHECK_INPUT(scales.value());
+    }
+
+    auto opt = means.options();
+    at::DimVector batch_dims(means.sizes().slice(0, means.dim() - 2));
+    uint32_t N = means.size(-2);    // number of gaussians
+
+    at::DimVector radii_shape(batch_dims);
+    radii_shape.append({N, 2});
+    at::Tensor radii = at::empty(radii_shape, opt.dtype(at::kInt));
+    at::DimVector means2d_shape(batch_dims);
+    means2d_shape.append({N, 2});
+    at::Tensor means2d = at::empty(means2d_shape, opt);
+    at::DimVector depths_shape(batch_dims);
+    depths_shape.append({N});
+    at::Tensor depths = at::empty(depths_shape, opt);
+    at::DimVector conics_shape(batch_dims);
+    conics_shape.append({N, 3});
+    at::Tensor conics = at::empty(conics_shape, opt);
+    at::Tensor compensations;
+    if (calc_compensations) {
+        // we dont want NaN to appear in this tensor, so we zero intialize it
+        at::DimVector compensations_shape(batch_dims);
+        compensations_shape.append({N});
+        compensations = at::zeros(compensations_shape, opt);
+    }
+
+    launch_projection_image_gs_fused_fwd_kernel(
+        // inputs
+        means,
+        covars,
+        thetas,
+        scales,
+        opacities,
+        image_width,
+        image_height,
+        eps2d,
+        radius_clip,
+        // outputs
+        radii,
+        means2d,
+        depths,
+        conics,
+        calc_compensations ? at::optional<at::Tensor>(compensations)
+                           : c10::nullopt
+    );
+    return std::make_tuple(radii, means2d, depths, conics, compensations);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+projection_image_gs_fused_bwd(
+    // fwd inputs
+    const at::Tensor means,                // [..., N, 3]
+    const at::optional<at::Tensor> covars, // [..., N, 3] optional
+    const at::optional<at::Tensor> thetas, // [..., N] optional
+    const at::optional<at::Tensor> scales, // [..., N, 2] optional
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const float eps2d,
+    // fwd outputs
+    const at::Tensor radii,                       // [..., N, 2]
+    const at::Tensor conics,                      // [..., N, 3]
+    const at::optional<at::Tensor> compensations, // [..., N] optional
+    // grad outputs
+    const at::Tensor v_means2d,                     // [..., N, 2]
+    const at::Tensor v_depths,                      // [..., N]
+    const at::Tensor v_conics,                      // [..., N, 3]
+    const at::optional<at::Tensor> v_compensations  // [..., N] optional
+) {
+    DEVICE_GUARD(means);
+    CHECK_INPUT(means);
+    if (covars.has_value()) {
+        CHECK_INPUT(covars.value());
+    } else {
+        assert(thetas.has_value() && scales.has_value());
+        CHECK_INPUT(thetas.value());
+        CHECK_INPUT(scales.value());
+    }
+    CHECK_INPUT(radii);
+    CHECK_INPUT(conics);
+    CHECK_INPUT(v_means2d);
+    CHECK_INPUT(v_depths);
+    CHECK_INPUT(v_conics);
+    if (compensations.has_value()) {
+        CHECK_INPUT(compensations.value());
+    }
+    if (v_compensations.has_value()) {
+        CHECK_INPUT(v_compensations.value());
+        assert(compensations.has_value());
+    }
+
+    at::Tensor v_means = at::zeros_like(means);
+    at::Tensor v_covars, v_thetas, v_scales; // optional
+    if (covars.has_value()) {
+        v_covars = at::zeros_like(covars.value());
+    } else {
+        v_thetas = at::zeros_like(thetas.value());
+        v_scales = at::zeros_like(scales.value());
+    }
+
+    launch_projection_image_gs_fused_bwd_kernel(
+        // inputs
+        means,
+        covars,
+        thetas,
+        scales,
+        image_width,
+        image_height,
+        eps2d,
+        radii,
+        conics,
+        compensations,
+        v_means2d,
+        v_depths,
+        v_conics,
+        v_compensations,
+        // outputs
+        v_means,
+        v_covars,
+        v_thetas,
+        v_scales
+    );
+
+    return std::make_tuple(v_means, v_covars, v_thetas, v_scales);
+}
+
 } // namespace gsplat

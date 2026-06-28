@@ -8,6 +8,7 @@ from .cuda._wrapper import (
     fully_fused_projection,
     fully_fused_projection_2dgs,
     fully_fused_projection_with_ut,
+    fully_fused_projection_image_gs,
     isect_offset_encode,
     isect_tiles,
     proj,
@@ -17,6 +18,7 @@ from .cuda._wrapper import (
     rasterize_to_pixels,
     rasterize_to_pixels_2dgs,
     rasterize_to_pixels_eval3d,
+    rasterize_to_pixels_image_gs,
     spherical_harmonics,
     world_to_cam,
 )

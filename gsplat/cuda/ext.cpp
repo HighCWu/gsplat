@@ -72,6 +72,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("rasterize_to_pixels_from_world_3dgs_fwd", &gsplat::rasterize_to_pixels_from_world_3dgs_fwd);
     m.def("rasterize_to_pixels_from_world_3dgs_bwd", &gsplat::rasterize_to_pixels_from_world_3dgs_bwd);
 
+    m.def("projection_image_gs_fused_fwd", &gsplat::projection_image_gs_fused_fwd);
+    m.def("projection_image_gs_fused_bwd", &gsplat::projection_image_gs_fused_bwd);
+    m.def("rasterize_to_pixels_image_gs_fwd", &gsplat::rasterize_to_pixels_image_gs_fwd);
+    m.def("rasterize_to_pixels_image_gs_bwd", &gsplat::rasterize_to_pixels_image_gs_bwd);
+
     // Cameras from 3DGUT
     py::enum_<ShutterType>(m, "ShutterType")
         .value("ROLLING_TOP_TO_BOTTOM", ShutterType::ROLLING_TOP_TO_BOTTOM)

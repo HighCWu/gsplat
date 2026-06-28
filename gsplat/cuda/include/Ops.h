@@ -563,4 +563,84 @@ rasterize_to_pixels_from_world_3dgs_bwd(
     const at::Tensor v_render_alphas  // [..., C, image_height, image_width, 1]
 );
 
+// Fuse the following operations for 2D Gaussians (ImageGS):
+// 1. compute covar from {thetas, scales} or use covars directly
+// 2. transform 2D gaussians from NDC space to pixel space
+//    - w/ minimum radius check
+// 3. add a bit blurring to the 2D gaussians for anti-aliasing.
+std::tuple<
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor,
+    at::Tensor>
+projection_image_gs_fused_fwd(
+    const at::Tensor means,                   // [..., N, 2]
+    const at::optional<at::Tensor> covars,    // [..., N, 3] optional
+    const at::optional<at::Tensor> thetas,    // [..., N] optional
+    const at::optional<at::Tensor> scales,    // [..., N, 2] optional
+    const at::optional<at::Tensor> opacities, // [..., N] optional
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const float eps2d,
+    const float radius_clip,
+    const bool calc_compensations
+);
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+projection_image_gs_fused_bwd(
+    // fwd inputs
+    const at::Tensor means,                       // [..., N, 2]
+    const at::optional<at::Tensor> covars,        // [..., N, 3] optional
+    const at::optional<at::Tensor> thetas,        // [..., N] optional
+    const at::optional<at::Tensor> scales,        // [..., N, 2] optional
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const float eps2d,
+    // fwd outputs
+    const at::Tensor radii,                       // [..., N, 2]
+    const at::Tensor conics,                      // [..., N, 3]
+    const at::optional<at::Tensor> compensations, // [..., N] optional
+    // grad outputs
+    const at::Tensor v_means2d,                     // [..., N, 2]
+    const at::Tensor v_depths,                      // [..., N]
+    const at::Tensor v_conics,                      // [..., N, 3]
+    const at::optional<at::Tensor> v_compensations  // [..., N] optional
+);
+
+// Rasterize 2D Gaussian to pixels with linear blending
+at::Tensor rasterize_to_pixels_image_gs_fwd(
+    // Gaussian parameters
+    const at::Tensor means2d,   // [..., N, 2] or [nnz, 2]
+    const at::Tensor conics,    // [..., N, 3] or [nnz, 3]
+    const at::Tensor colors,    // [..., N, channels] or [nnz, channels]
+    const at::Tensor opacities, // [..., N]  or [nnz]
+    const at::optional<at::Tensor> backgrounds, // [..., channels]
+    const at::optional<at::Tensor> masks,       // [..., tile_height, tile_width]
+    // image size
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const uint32_t tile_size,
+    // intersections
+    const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+    const at::Tensor flatten_ids   // [n_isects]
+);
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+rasterize_to_pixels_image_gs_bwd(
+    // Gaussian parameters
+    const at::Tensor means2d,         // [..., N, 2] or [nnz, 2]
+    const at::Tensor conics,          // [..., N, 3] or [nnz, 3]
+    const at::Tensor colors,          // [..., N, channels] or [nnz, channels]
+    const at::Tensor opacities,       // [..., N]  or [nnz]
+    const at::optional<at::Tensor> masks, // [..., tile_height, tile_width]
+    // image size
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const uint32_t tile_size,
+    // intersections
+    const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+    const at::Tensor flatten_ids,  // [n_isects]
+    // gradients of outputs
+    const at::Tensor v_render_colors // [..., image_height, image_width, channels]
+);
+
 } // namespace gsplat
