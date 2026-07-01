@@ -624,6 +624,24 @@ at::Tensor rasterize_to_pixels_image_gs_fwd(
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids   // [n_isects]
 );
+std::tuple<at::Tensor, at::Tensor> rasterize_to_pixels_image_gs_topk_fwd(
+    // Gaussian parameters
+    const at::Tensor means2d,   // [..., N, 2] or [nnz, 2]
+    const at::Tensor conics,    // [..., N, 3] or [nnz, 3]
+    const at::Tensor colors,    // [..., N, channels] or [nnz, channels]
+    const at::Tensor opacities, // [..., N]  or [nnz]
+    const at::optional<at::Tensor> backgrounds, // [..., channels]
+    const at::optional<at::Tensor> masks,       // [..., tile_height, tile_width]
+    // image size
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const uint32_t tile_size,
+    // intersections
+    const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+    const at::Tensor flatten_ids,  // [n_isects]
+    // top-k normalization
+    const uint32_t topk
+);
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 rasterize_to_pixels_image_gs_bwd(
     // Gaussian parameters
@@ -641,6 +659,28 @@ rasterize_to_pixels_image_gs_bwd(
     const at::Tensor flatten_ids,  // [n_isects]
     // gradients of outputs
     const at::Tensor v_render_colors // [..., image_height, image_width, channels]
+);
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+rasterize_to_pixels_image_gs_topk_bwd(
+    // Gaussian parameters
+    const at::Tensor means2d,         // [..., N, 2] or [nnz, 2]
+    const at::Tensor conics,          // [..., N, 3] or [nnz, 3]
+    const at::Tensor colors,          // [..., N, channels] or [nnz, channels]
+    const at::Tensor opacities,       // [..., N]  or [nnz]
+    const at::optional<at::Tensor> masks, // [..., tile_height, tile_width]
+    // image size
+    const uint32_t image_width,
+    const uint32_t image_height,
+    const uint32_t tile_size,
+    // intersections
+    const at::Tensor tile_offsets, // [..., tile_height, tile_width]
+    const at::Tensor flatten_ids,  // [n_isects]
+    // forward outputs
+    const at::Tensor pixel_topk,   // [..., image_height, image_width, topk]
+    // gradients of outputs
+    const at::Tensor v_render_colors, // [..., image_height, image_width, channels]
+    // top-k normalization
+    const uint32_t topk
 );
 
 } // namespace gsplat

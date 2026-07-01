@@ -1792,6 +1792,8 @@ def rasterization_image_gs(
     packed: bool = False,
     covars: Optional[Tensor] = None, # [..., N, 3]
     blend_mode: Literal["linear", "alpha"] = "linear",
+    topk_norm: bool = False,
+    topk: int = 10,
     rasterize_mode: Literal["classic", "antialiased"] = "classic",
     absgrad: bool = False,
 ) -> Tuple[Tensor, Optional[Tensor], Dict]:
@@ -1821,6 +1823,11 @@ def rasterization_image_gs(
             'linear': Additive linear blending (`C = sum(C_i * o_i * w_i)`). Does not model occlusion.
             'alpha': Standard alpha compositing, which models occlusion.
             Default is 'linear'.
+        topk_norm: If True and `blend_mode="linear"`, normalize linear-blend
+            contributions using the top-k Gaussian responses for each pixel.
+            Default is False.
+        topk: Number of Gaussians to retain per pixel when `topk_norm` is True.
+            Default is 10.
         rasterize_mode: The anti-aliasing mode. 'classic' or 'antialiased'. Default is 'classic'.
         absgrad: If true, computes absolute gradients for means2d (only for 'alpha' blend mode). Default is False.
 
@@ -1921,10 +1928,14 @@ def rasterization_image_gs(
             flatten_ids,
             backgrounds=backgrounds,
             packed=False,
+            topk_norm=topk_norm,
+            topk=topk,
         )
         render_alphas = None # Linear blend does not produce an alpha channel
 
     elif blend_mode == "alpha":
+        if topk_norm:
+            raise ValueError("topk_norm is only supported with blend_mode='linear'.")
         # Re-using the standard 3DGS alpha-blend rasterizer.
         render_colors, render_alphas = rasterize_to_pixels(
             means2d,

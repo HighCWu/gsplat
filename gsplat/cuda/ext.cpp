@@ -76,6 +76,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("projection_image_gs_fused_bwd", &gsplat::projection_image_gs_fused_bwd);
     m.def("rasterize_to_pixels_image_gs_fwd", &gsplat::rasterize_to_pixels_image_gs_fwd);
     m.def("rasterize_to_pixels_image_gs_bwd", &gsplat::rasterize_to_pixels_image_gs_bwd);
+    m.def("rasterize_to_pixels_image_gs_topk_fwd", &gsplat::rasterize_to_pixels_image_gs_topk_fwd);
+    m.def("rasterize_to_pixels_image_gs_topk_bwd", &gsplat::rasterize_to_pixels_image_gs_topk_bwd);
 
     // Cameras from 3DGUT
     py::enum_<ShutterType>(m, "ShutterType")

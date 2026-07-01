@@ -2792,6 +2792,8 @@ def rasterize_to_pixels_image_gs(
     backgrounds: Optional[Tensor] = None,  # [..., channels]
     masks: Optional[Tensor] = None,  # [..., tile_height, tile_width]
     packed: bool = False,
+    topk_norm: bool = False,
+    topk: int = 10,
 ) -> Tensor:
     """Rasterizes 2D Gaussians to pixels using linear blending.
 
@@ -2808,6 +2810,10 @@ def rasterize_to_pixels_image_gs(
         backgrounds: Background colors. [..., channels]. Default: None.
         masks: Optional tile mask to skip rendering. [..., tile_height, tile_width]. Default: None.
         packed: If True, the input tensors are expected to be packed. Default: False.
+        topk_norm: If True, normalize linear-blend contributions using the top-k
+            Gaussian responses for each pixel. Default: False.
+        topk: Number of Gaussians to retain per pixel when `topk_norm` is True.
+            Default: 10.
 
     Returns:
         Rendered colors, shape [..., image_height, image_width, channels]
@@ -2877,6 +2883,8 @@ def rasterize_to_pixels_image_gs(
         tile_size,
         isect_offsets.contiguous(),
         flatten_ids.contiguous(),
+        topk_norm,
+        topk,
     )
 
     if padded_channels > 0:
@@ -2885,7 +2893,7 @@ def rasterize_to_pixels_image_gs(
 
 
 class _RasterizeToPixelsImageGS(torch.autograd.Function):
-    """Rasterize 2D gaussians with linear blending"""
+    """Rasterize 2D Gaussians with linear blending."""
 
     @staticmethod
     def forward(
@@ -2901,22 +2909,43 @@ class _RasterizeToPixelsImageGS(torch.autograd.Function):
         tile_size: int,
         isect_offsets: Tensor,  # [..., tile_height, tile_width]
         flatten_ids: Tensor,  # [n_isects]
+        topk_norm: bool,
+        topk: int,
     ) -> Tensor:
-        render_colors = _make_lazy_cuda_func(
-            "rasterize_to_pixels_image_gs_fwd"
-        )(
-            means2d,
-            conics,
-            colors,
-            opacities,
-            backgrounds,
-            masks,
-            width,
-            height,
-            tile_size,
-            isect_offsets,
-            flatten_ids,
-        )
+        if topk_norm:
+            render_colors, pixel_topk = _make_lazy_cuda_func(
+                "rasterize_to_pixels_image_gs_topk_fwd"
+            )(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                backgrounds,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+                topk,
+            )
+        else:
+            render_colors = _make_lazy_cuda_func(
+                "rasterize_to_pixels_image_gs_fwd"
+            )(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                backgrounds,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+            )
+            pixel_topk = torch.empty(0, device=means2d.device, dtype=torch.int32)
 
         ctx.save_for_backward(
             means2d,
@@ -2926,10 +2955,13 @@ class _RasterizeToPixelsImageGS(torch.autograd.Function):
             masks,
             isect_offsets,
             flatten_ids,
+            pixel_topk,
         )
         ctx.width = width
         ctx.height = height
         ctx.tile_size = tile_size
+        ctx.topk_norm = topk_norm
+        ctx.topk = topk
 
         return render_colors
 
@@ -2946,28 +2978,50 @@ class _RasterizeToPixelsImageGS(torch.autograd.Function):
             masks,
             isect_offsets,
             flatten_ids,
+            pixel_topk,
         ) = ctx.saved_tensors
         width = ctx.width
         height = ctx.height
         tile_size = ctx.tile_size
-        
-        v_means2d, v_conics, v_colors, v_opacities = _make_lazy_cuda_func("rasterize_to_pixels_image_gs_bwd")(
-            means2d,
-            conics,
-            colors,
-            opacities,
-            masks,
-            width,
-            height,
-            tile_size,
-            isect_offsets,
-            flatten_ids,
-            v_render_colors.contiguous(),
-        )
+        topk_norm = ctx.topk_norm
+        topk = ctx.topk
 
-        # Gradients for backgrounds are not computed in this model
+        if topk_norm:
+            v_means2d, v_conics, v_colors, v_opacities = _make_lazy_cuda_func(
+                "rasterize_to_pixels_image_gs_topk_bwd"
+            )(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+                pixel_topk,
+                v_render_colors.contiguous(),
+                topk,
+            )
+        else:
+            v_means2d, v_conics, v_colors, v_opacities = _make_lazy_cuda_func("rasterize_to_pixels_image_gs_bwd")(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+                v_render_colors.contiguous(),
+            )
+
+        # Gradients for backgrounds are not computed in this model.
         v_backgrounds = None
-        
+
         # Match the order of inputs in the forward pass
         return (
             v_means2d,
@@ -2975,10 +3029,12 @@ class _RasterizeToPixelsImageGS(torch.autograd.Function):
             v_colors,
             v_opacities,
             v_backgrounds,
-            None, # masks
-            None, # width
-            None, # height
-            None, # tile_size
-            None, # isect_offsets
-            None, # flatten_ids
+            None,  # masks
+            None,  # width
+            None,  # height
+            None,  # tile_size
+            None,  # isect_offsets
+            None,  # flatten_ids
+            None,  # topk_norm
+            None,  # topk
         )
